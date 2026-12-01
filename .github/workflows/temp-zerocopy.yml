@@ -1,0 +1,110 @@
+name: temporary zerocopy test
+
+on:
+  push:
+    branches: [ci-zerocopy]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  BASE: 1a6fe6680
+
+jobs:
+  test:
+    name: test ${{ matrix.os }} ${{ matrix.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        toolchain: ["1.89", stable]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
+      - run: rustup override set ${{ matrix.toolchain }}
+      - name: no default features
+        run: cargo test --no-default-features
+      - name: default features
+        if: ${{ !cancelled() }}
+        run: cargo test
+      - name: all features
+        if: ${{ !cancelled() }}
+        run: cargo test --all-features
+      - name: zopfli only
+        if: ${{ !cancelled() }}
+        run: cargo test --no-default-features --features deflate-zopfli
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
+      - run: rustup override set stable
+      - name: fmt
+        run: cargo fmt --check --all
+      # The same clippy command as the project's style_and_docs workflow.
+      - name: clippy, all features
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-features -- -D warnings
+      - name: clippy, no default features
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --no-default-features -- -D warnings
+      - name: clippy, default features
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace -- -D warnings
+      - name: clippy, fuzz targets, all features
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-features --manifest-path fuzz/Cargo.toml -- -D warnings
+      - name: doc
+        if: ${{ !cancelled() }}
+        run: cargo doc --no-deps --all-features
+      - name: dependency tree added by zerocopy
+        if: ${{ !cancelled() }}
+        run: |
+          cargo tree -e normal --prefix none --no-dedupe -i zerocopy || true
+          cargo tree -e normal --prefix none | sort -u > after.txt
+          git worktree add ../base "$BASE"
+          (cd ../base && cargo tree -e normal --prefix none | sort -u) > before.txt
+          echo "--- crates added to the normal dependency tree:"
+          comm -13 before.txt after.txt
+
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: header decoding, master against this branch
+        run: |
+          git worktree add ../old "$BASE"
+          sed -i 's/^name = "zip"$/name = "zip_old"/' ../old/Cargo.toml
+          mkdir -p ../hbench/src
+          cp .github/zc-bench-main.rs ../hbench/src/main.rs
+          cat > ../hbench/Cargo.toml <<'EOF'
+          [package]
+          name = "hbench"
+          version = "0.0.0"
+          edition = "2024"
+          [dependencies]
+          zip_old = { path = "../old", package = "zip_old", default-features = false }
+          zip_new = { path = "../zip2", package = "zip", default-features = false }
+          [profile.release]
+          debug = false
+          EOF
+          cd ../hbench && cargo run --release
+      - name: project benchmark list_zip_archive (5,000 entries), master as baseline
+        run: |
+          cd ../old && git checkout -- Cargo.toml && cargo bench --bench zip_file_list -- --save-baseline master --noplot
+          rm -rf "$GITHUB_WORKSPACE/target/criterion" && mkdir -p "$GITHUB_WORKSPACE/target" && cp -r target/criterion "$GITHUB_WORKSPACE/target/"
+          cd "$GITHUB_WORKSPACE" && cargo bench --bench zip_file_list -- --baseline master --noplot
